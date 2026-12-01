@@ -146,6 +146,17 @@ CREATE TABLE IF NOT EXISTS wishes (
     status TEXT NOT NULL DEFAULT 'open',
     note TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS candles (
+    inst_id TEXT NOT NULL,
+    bar TEXT NOT NULL,
+    ts INTEGER NOT NULL,
+    open REAL NOT NULL,
+    high REAL NOT NULL,
+    low REAL NOT NULL,
+    close REAL NOT NULL,
+    volume REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (inst_id, bar, ts)
+);
 """
 
 # Columns added after a table was first created: (table, column, declaration).
@@ -173,6 +184,37 @@ class Journal:
                 if column not in known:
                     self._db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
             self._db.commit()
+
+    # ---------------------------------------------------------------- candles
+
+    def save_candles(self, inst_id: str, bar: str, candles) -> int:
+        """Keeps closed candles (history.py); a candle already kept is written over. Returns how many were given."""
+        rows = [(inst_id, bar, int(c.ts), c.open, c.high, c.low, c.close, c.volume or 0.0) for c in candles if c.confirmed]
+        with self._lock:
+            self._db.executemany(
+                "INSERT OR REPLACE INTO candles (inst_id, bar, ts, open, high, low, close, volume) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                rows,
+            )
+            self._db.commit()
+        return len(rows)
+
+    def kept_candles(self, inst_id: str, bar: str, start_ms: int = 0, end_ms: int | None = None) -> list:
+        """Kept candles in [start_ms, end_ms), oldest first."""
+        from .models import Candle
+
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT ts, open, high, low, close, volume FROM candles WHERE inst_id = ? AND bar = ? AND ts >= ? AND ts < ?"
+                " ORDER BY ts ASC",
+                (inst_id, bar, int(start_ms), int(end_ms if end_ms is not None else 2**62)),
+            ).fetchall()
+        return [Candle(row["ts"], row["open"], row["high"], row["low"], row["close"], row["volume"]) for row in rows]
+
+    def prune_candles(self, before_ms: int) -> int:
+        with self._lock:
+            done = self._db.execute("DELETE FROM candles WHERE ts < ?", (int(before_ms),)).rowcount
+            self._db.commit()
+        return done
 
     def record_snapshot(self, state: AccountState, ts: float | None = None) -> None:
         positions = json.dumps([asdict(position) for position in state.positions], ensure_ascii=False)

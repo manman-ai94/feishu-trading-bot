@@ -39,6 +39,8 @@ from .track import Levels, Scorer, track_text_for_ai
 from .trading import TradeDesk
 from .releases import news_text, told
 from .upkeep import Health, Upkeep, going_round, restart_text
+from .history import History
+from .pulse import Pulse
 from .watch import PositionWatch
 
 log = logging.getLogger(__name__)
@@ -294,10 +296,16 @@ def run(cfg: Config, env_file: str | os.PathLike = ".env") -> None:
     watch = PositionWatch(
         journal, okx, analyst, cfg, reporter.current_state, reporter.exposure_lines, reporter.to_chat,
     )  # fmt: skip
+    kept = History(journal, okx, lambda: tuple(cfg.watch_instruments[:1]), cfg.tz)
+    analyst.attach_history(kept)
+    pulse = Pulse(
+        journal, okx, lambda: cfg.watch_instruments[0] if cfg.watch_instruments else "", discipline.allowed_now,
+        lambda chat_id, text: feishu.send_text(chat_id, text), cfg.tz,
+    )  # fmt: skip
     router = Router(
         cfg, feishu, okx, analyst, reporter, bot_open_id, save_setting=save_setting, restart=restart,
         resolver=resolver, knowledge=knowledge, usage=journal.usage_between, trade=desk, journal=journal,
-        alerts=alerts, watch=watch, discipline=discipline, trail=trail,
+        alerts=alerts, watch=watch, discipline=discipline, trail=trail, pulse=pulse,
     )  # fmt: skip
     log.info("trading: %s (instruments: %s)", desk.mode, ", ".join(cfg.tradable_instruments))
     log.info("owners: the owner and %d other(s) with the same rights", len(cfg.co_owner_open_ids))
@@ -363,6 +371,10 @@ def run(cfg: Config, env_file: str | os.PathLike = ".env") -> None:
     log.info("price alerts: %d active", len(journal.alerts("active")))
     if cfg.has_account:
         threading.Thread(target=trail.run_forever, args=(stop,), name="trail", daemon=True).start()
+    threading.Thread(target=kept.run_forever, args=(stop,), name="history", daemon=True).start()
+    if cfg.has_account:
+        threading.Thread(target=pulse.run_forever, args=(stop,), name="pulse", daemon=True).start()
+        log.info("15-minute state: %s", "on" if pulse.setting() else "off")
     if cfg.has_account:
         threading.Thread(target=watch.run_forever, args=(stop,), name="watch", daemon=True).start()
         watching = watch.watching()

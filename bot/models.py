@@ -61,6 +61,9 @@ class Position:
     coin_ccy: str = ""
     c_time: int = 0  # when OKX opened this position, in milliseconds; additions keep it
     unit: str = "张"  # what `qty` counts: 张 (contracts) on OKX, 手 (lots) on MT5
+    # How much of `qty` the bot did not open: placed by hand in the broker's app or terminal. None when the
+    # broker does not say (OKX); on MT5 it is the tickets without the bot's magic number.
+    by_hand: float | None = None
 
     @property
     def pnl_ccy(self) -> str:
@@ -144,6 +147,16 @@ COIN_NAMES = {"XAU": "盎司", "XAG": "盎司"}  # on MT5, gold and silver are c
 def coin_name(ccy: str, unit: str = "张") -> str:
     """What the coins of a contract are called to the trader: on MT5 gold is in ounces, not "XAU"."""
     return COIN_NAMES.get(ccy, ccy) if unit == "手" else ccy
+
+
+def qty_text(qty: float, unit: str = "张", coins: float | None = None, coin_ccy: str = "") -> str:
+    """A size in the account's own unit: "0.1 手（10 盎司）" on MT5, "3 张" on OKX."""
+    if unit == "手":
+        text = f"{qty:,.10g} 手"
+        if coins and coin_ccy:
+            text += f"（{coins:,.8g} {coin_name(coin_ccy, unit)}）"
+        return text
+    return f"{qty:,.10g} {unit or '张'}"
 
 
 def size_text(position: "Position") -> str:
@@ -376,6 +389,7 @@ class OrderInfo:
     fee: float | None = None  # negative when a fee was charged
     sl_trigger_px: float | None = None  # the stop-loss that comes with it once it fills
     tp_trigger_px: float | None = None
+    unit: str = "张"  # what `sz` counts: 张 on OKX, 手 on MT5
 
     @property
     def remaining(self) -> float:

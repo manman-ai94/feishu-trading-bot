@@ -114,7 +114,7 @@ def order_line(order: OrderInfo) -> str:
     side = "买" if order.side == "buy" else "卖"
     left = order.sz - order.filled_sz
     kind = "只减仓" if order.reduce_only else ("限价" if order.px is not None else order.ord_type or "")
-    return f"{order.inst_id} {kind}{side} {_num(order.px)}（{left:,.10g} 张）"
+    return f"{order.inst_id} {kind}{side} {_num(order.px)}（{left:,.10g} {order.unit or '张'}）"
 
 
 def release_text(release: Release, now: float, tz: tzinfo, state: AccountState, orders: list[OrderInfo], atrs: dict[str, float | None]) -> str:

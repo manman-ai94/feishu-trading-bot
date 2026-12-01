@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from .models import to_float
+from .models import coin_name, to_float
 from .okx_client import OkxError, OkxNetworkError
 from .okx_trade import ORDER_TAG
 
@@ -84,6 +84,21 @@ class _Market:
         if spec is None:
             return None, ""
         return contracts * float(spec.coins_per_contract), spec.ct_val_ccy
+
+    def lot(self, inst_id: str) -> str:
+        """What one contract is called: 手 (a lot) on MT5, 张 on OKX. Read with the contract size."""
+        spec = self._specs.get(inst_id)
+        return str(getattr(spec, "unit", "") or "张")
+
+    def sized(self, inst_id: str, contracts: float, coins: float | None, unit: str, contracts_too: bool = True) -> str:
+        """A size in the account's own words: "0.1 手（10 盎司）" on MT5, "10 XAU（10000 张）" on OKX (without the
+        contracts when not `contracts_too`)."""
+        lot = self.lot(inst_id)
+        if coins is None:
+            return f"{_plain(contracts)} {lot}"
+        if lot == "手":
+            return f"{_plain(contracts)} 手（{_plain(coins)} {coin_name(unit, lot)}）"
+        return f"{_plain(coins)} {unit}（{_plain(contracts)} 张）" if contracts_too else f"{_plain(coins)} {unit}"
 
     def last(self, inst_id: str) -> float | None:
         if inst_id not in self._last:
@@ -192,13 +207,11 @@ def _order_line(row: dict, market: _Market, equity: float | None, tz: ZoneInfo) 
     name = ORDER_NAMES.get(str(row.get("ordType", "")), str(row.get("ordType", "")) or "委托")
     if inst_type in ("SPOT", "MARGIN"):
         size = f"{_plain(contracts or 0)} {inst_id.split('-')[0]}"
-    elif coins is not None:
-        size = f"{_plain(coins)} {unit}（{_plain(contracts or 0)} 张）"
     else:
-        size = f"{_plain(contracts or 0)} 张"
+        size = market.sized(inst_id, contracts or 0, coins, unit)
     text = f"{inst_id} {name} {_direction(row)} {size}，价格 {_px(px)}{_distance(px, market.last(inst_id))}"
     if filled:
-        text += f"，已成交 {_plain(filled)} 张"
+        text += f"，已成交 {_plain(filled)} {market.lot(inst_id)}"
     if coins is not None and px:
         notional = coins * px
         text += f"，名义价值约 {notional:,.2f}"
@@ -220,7 +233,7 @@ def _algo_line(row: dict, market: _Market, tz: ZoneInfo) -> str:
     whole = str(row.get("closeFraction", "")) == "1"
     contracts = to_float(row.get("sz"))
     coins, unit = market.coins(inst_id, str(row.get("instType", "")), contracts)
-    size = "整个仓位" if whole or not contracts else (f"{_plain(coins)} {unit}" if coins is not None else f"{_plain(contracts)} 张")
+    size = "整个仓位" if whole or not contracts else market.sized(inst_id, contracts, coins, unit, contracts_too=False)
     head = f"{inst_id} {name} {_direction(row)} {size}"
     if kind == "trigger":
         trigger = to_float(row.get("triggerPx"))

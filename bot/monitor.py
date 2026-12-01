@@ -44,6 +44,8 @@ class Event:
     public_lines: tuple[str, ...] = ()
     to_group: bool = False
     warning: bool = False
+    by_hand: bool = False  # an opening or an addition the bot did not place (MT5 tells; OKX does not)
+    direction: str = ""  # long | short, for the events about one position
 
 
 def _px(value: float | None) -> str:
@@ -71,6 +73,19 @@ def _size(position: Position) -> str:
     return text
 
 
+def _hand_added(before: Position | None, position: Position) -> bool:
+    """Whether the part opened by hand grew between two polls: a position opened, or added to, outside the bot."""
+    if position.by_hand is None:
+        return False
+    earlier = (before.by_hand or 0.0) if before is not None else 0.0
+    return position.by_hand - earlier > QTY_TOLERANCE
+
+
+def _was(before: Position, position: Position) -> str:
+    """The earlier size, in the same unit as the size now: "0.06 手" on MT5, "3 张" on OKX."""
+    return f"{_qty(before.qty)} {position.unit or '张'}"
+
+
 def diff_positions(previous: dict[tuple, Position], current: dict[tuple, Position]) -> list[Event]:
     """Compare two polls and describe what changed."""
     events: list[Event] = []
@@ -90,6 +105,8 @@ def diff_positions(previous: dict[tuple, Position], current: dict[tuple, Positio
                     ),
                     public_lines=(f"均价 {_px(position.avg_px)}", _stops_line(position)),
                     to_group=True,
+                    by_hand=_hand_added(None, position),
+                    direction=position.direction,
                 )
             )
             continue
@@ -103,11 +120,13 @@ def diff_positions(previous: dict[tuple, Position], current: dict[tuple, Positio
                     title=f"{'加仓' if increased else '减仓'}：{name}",
                     inst_id=position.inst_id,
                     private_lines=(
-                        f"{_qty(before.qty)} 张变为 {_size(position)}",
+                        f"{_was(before, position)}变为 {_size(position)}",
                         f"均价 {_px(before.avg_px)} 变为 {_px(position.avg_px)}",
                     ),
                     public_lines=(f"现均价 {_px(position.avg_px)}，标记价 {_px(position.mark_px)}",),
                     to_group=True,
+                    by_hand=increased and _hand_added(before, position),
+                    direction=position.direction,
                 )
             )
 
@@ -236,6 +255,25 @@ def check_risk(state: AccountState, cfg: Config, day_start_equity: float | None)
                 )
             )
     return events
+
+
+def how_to_act(cfg: Config, inst_ids: list[str], close: bool = True) -> str:
+    """The commands that would lower the risk, ready to send; the price is the owner's to fill in.
+    "" when there is nothing he could send: trading off, or those commands not open."""
+    if cfg.trading != "live":
+        return ""  # on the demo account an order would not touch the position being watched
+    bases = [inst_id.split("-")[0] for inst_id in inst_ids if inst_id in cfg.tradable_instruments]
+    if not bases:
+        return ""
+    commands = []
+    if "stops" in cfg.trade_actions:
+        commands.append(f"“止损 {bases[0]} 价格”")
+    if close and "close" in cfg.trade_actions:
+        commands.append(f"“平仓 {bases[0]} 一半”")
+    if not commands:
+        return ""
+    where = "私聊或在群里 @我" if cfg.group_trading and cfg.group_chat_id and cfg.group_show_pnl else "私聊"
+    return f"要调的话，{where}发{'或'.join(commands)}，回确认码才执行。"
 
 
 class Monitor:
@@ -624,23 +662,7 @@ class Monitor:
         )
 
     def _how_to_act(self, inst_ids: list[str], close: bool = True) -> str:
-        """The commands that would lower the risk, ready to send; the price is the owner's to fill in.
-        "" when there is nothing he could send: trading off, or those commands not open."""
-        cfg = self._cfg
-        if cfg.trading != "live":
-            return ""  # on the demo account an order would not touch the position being watched
-        bases = [inst_id.split("-")[0] for inst_id in inst_ids if inst_id in cfg.tradable_instruments]
-        if not bases:
-            return ""
-        commands = []
-        if "stops" in cfg.trade_actions:
-            commands.append(f"“止损 {bases[0]} 价格”")
-        if close and "close" in cfg.trade_actions:
-            commands.append(f"“平仓 {bases[0]} 一半”")
-        if not commands:
-            return ""
-        where = "私聊或在群里 @我" if cfg.group_trading and cfg.group_chat_id and cfg.group_show_pnl else "私聊"
-        return f"要调的话，{where}发{'或'.join(commands)}，回确认码才执行。"
+        return how_to_act(self._cfg, inst_ids, close)
 
     def _cooled_down(self, event: Event, now: float) -> bool:
         key = (event.kind, event.inst_id)

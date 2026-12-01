@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from .models import to_float
+from .models import qty_text, to_float
 
 log = logging.getLogger(__name__)
 
@@ -57,6 +57,15 @@ class Closed:
     ccy: str
     closed_at: float  # seconds
     opened_at: float | None = None  # seconds; when OKX created the position
+    unit: str = "张"  # what `closed_size` counts: 张 on OKX, 手 on MT5
+    coins: float | None = None  # what `closed_size` adds up to, when the broker says (MT5: ounces of gold)
+    coin_ccy: str = ""
+    close_by: str = ""  # "hand": closed in the broker's app by the trader; "bot": by the bot's order; "": not said (OKX)
+
+    @property
+    def size_text(self) -> str:
+        """"0.1 手（10 盎司）" on MT5, "3 张" on OKX; "" when the size is not known."""
+        return qty_text(self.closed_size, self.unit, self.coins, self.coin_ccy) if self.closed_size else ""
 
     @classmethod
     def from_okx(cls, row: dict) -> Closed | None:
@@ -80,6 +89,10 @@ class Closed:
             ccy=str(row.get("ccy", "")),
             closed_at=closed_at,
             opened_at=_seconds(row.get("cTime")),
+            unit=str(row.get("unit") or "张"),
+            coins=to_float(row.get("coins")),
+            coin_ccy=str(row.get("coinCcy") or ""),
+            close_by=str(row.get("closeBy") or ""),
         )
 
 
@@ -145,6 +158,10 @@ def how_it_closed(closed: Closed, triggers: list[Trigger]) -> str:
     trigger = trigger_for(closed, triggers)
     if trigger is not None:
         return "止损单触发" if trigger.side == "sl" else "止盈单触发"
+    if closed.close_by == "hand":
+        return "手动平仓（交易员自己在软件里平的，不是止盈止损单触发的）"
+    if closed.close_by == "bot":
+        return "机器人下的平仓单（交易员在飞书里确认的，不是止盈止损单触发的）"
     return "平仓单（不是止盈止损单触发的）"
 
 
@@ -196,7 +213,7 @@ def history_text(closed: list[Closed], triggers: list[Trigger], tz: ZoneInfo, si
     for c in rows[:limit]:
         when = datetime.fromtimestamp(c.closed_at, tz).strftime("%m-%d %H:%M")
         side = "多" if c.direction == "long" else "空"
-        size = f"，平了 {c.closed_size:,.10g} 张" if c.closed_size else ""
+        size = f"，平了 {c.size_text}" if c.closed_size else ""
         lines.append(f"- {when} {c.inst_id} {side}单{size}；" + "；".join(close_lines(c, triggers)))
     return "\n".join(lines)
 

@@ -74,6 +74,27 @@ CLIENT_TOOLS: tuple[dict, ...] = (
         },
     },
     {
+        "name": "get_history",
+        "description": (
+            "The long view of one instrument from the daily and 4-hour candles the program keeps (two years and more "
+            "for gold): without dates, a summary worked out by the program (the two-year, one-year and three-month "
+            "ranges and where the price sits in them, the trend against the 50- and 200-day EMAs, the daily ATR "
+            "against its usual, the last eight quarters and twelve months, and the swing highs and lows nearest above "
+            "and below the price, with their dates). With `start` (and `end`), the raw candles of that stretch, at "
+            "most 150. Use it for the big picture, for levels from months back, and for what happened around a date."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "symbol": {"type": "string", "description": "Ticker, name or OKX instrument id."},
+                "start": {"type": "string", "description": "First date, YYYY-MM-DD. Leave out for the summary."},
+                "end": {"type": "string", "description": "Last date, YYYY-MM-DD. Default: the latest kept."},
+                "bar": {"type": "string", "enum": ["1D", "4H"], "description": "With dates: candle size. Default 1D."},
+            },
+            "required": ["symbol"],
+        },
+    },
+    {
         "name": "search_knowledge",
         "description": (
             "Search the trader's own knowledge base: his trading rules, notes, and material he collected about "
@@ -161,7 +182,7 @@ ACCOUNT_TOOLS: tuple[dict, ...] = (
     },
 )
 # Offered only when the toolbox was given what the tool reads from.
-OPTIONAL_TOOLS = {"search_knowledge": "_knowledge", "get_positioning": "_crowd", "get_macro": "_macro"}
+OPTIONAL_TOOLS = {"search_knowledge": "_knowledge", "get_positioning": "_crowd", "get_macro": "_macro", "get_history": "_kept"}
 
 
 class ToolError(Exception):
@@ -181,6 +202,10 @@ class Toolbox:
         self._account: Callable[[], str | None] | None = None
         self._history: Callable[[int], str] | None = None
         self._setup: Callable[[str, str, float, float, float, bool], str] | None = None
+        self._kept = None  # history.History, once attached: the daily and 4-hour candles the program keeps
+
+    def attach_history(self, kept) -> None:
+        self._kept = kept
 
     def attach_account(self, account: Callable[[], str | None], history: Callable[[int], str]) -> None:
         """How the account tools read: `account()` the account and its orders, fresh; `history(days)` the closes.
@@ -226,6 +251,8 @@ class Toolbox:
                 return self._market(tool_input), False
             if name == "get_candles":
                 return self._candles(tool_input), False
+            if name == "get_history":
+                return self._history_text(tool_input), False
             if name == "search_knowledge":
                 return self._search(tool_input), False
             if name == "get_positioning":
@@ -278,6 +305,25 @@ class Toolbox:
             raise ToolError("limit 要是整数。")
         candles = self._okx.candles(inst_id, bar, max(1, min(limit, MAX_CANDLES)))
         return candles_text(inst_id, bar, candles, self._tz)
+
+    def _history_text(self, tool_input: dict) -> str:
+        from .history import parse_day
+
+        if self._kept is None:
+            raise ToolError("长期 K 线没有存。")
+        inst_id = self._instrument(tool_input)
+        if tool_input.get("start") in (None, ""):
+            return self._kept.summary_text(inst_id)
+        start = parse_day(tool_input.get("start"))
+        end = parse_day(tool_input.get("end")) if tool_input.get("end") else None
+        if start is None or (tool_input.get("end") and end is None):
+            raise ToolError("日期要写成 YYYY-MM-DD。")
+        bar = tool_input.get("bar") or "1D"
+        if bar not in ("1D", "4H"):
+            raise ToolError("bar 只能是 1D 或 4H。")
+        from datetime import date
+
+        return self._kept.window_text(inst_id, bar, start, end or date.max)
 
     def _search(self, tool_input: dict) -> str:
         query = tool_input.get("query")

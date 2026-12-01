@@ -431,6 +431,67 @@ class Discipline:
             return f"今天已经开了 {status.opened} 笔新仓，到了每天 {cfg.plan_max_trades} 笔的上限。" + tail
         return ""
 
+    def allowed_now(self, inst_id: str) -> tuple[str, str]:
+        """What the day's rules allow for a new position in this instrument right now, for the 15-minute state:
+        ("long" | "short" | "both" | "none", why in words when it is "none"). Reading the records fails closed."""
+        cfg = self._cfg
+        base = inst_id.split("-")[0]
+        now = self._clock()
+        near = [r for r in econ.releases() if now - NEWS_AFTER_SECONDS <= r.at <= now + NEWS_AHEAD_SECONDS]
+        if near:
+            return "none", f"{near[0].name} {both(near[0].at, cfg.tz, '%H:%M')} 公布，前后半小时不开新仓"
+        try:
+            status = self.status()
+            breaker = self.breaker() if self.breaker else ""
+        except (OkxError, OkxNetworkError):
+            return "none", f"读不到 {cfg.broker_name} 的记录"
+        if status.stopped:
+            return "none", f"今天停手：{status.stopped}"
+        if breaker:
+            return "none", "熔断中"
+        if cfg.plan_max_trades and status.opened >= cfg.plan_max_trades:
+            return "none", f"今天 {cfg.plan_max_trades} 笔新仓已经开满"
+        plan = self.plan(status.day)
+        item = plan.item(inst_id) if plan is not None else None
+        if item is None:
+            if not cfg.plan_required:
+                return "both", ""
+            return "none", "今天还没有交易计划" if plan is None else f"今天的计划里没有 {base}"
+        if item.bias == "none":
+            return "none", "今天的计划是观望"
+        return item.bias, ""
+
+    def breaches(self, inst_id: str, direction: str, adding: bool = False) -> list[str]:
+        """For a position already opened (or added to) by hand, outside the bot: which of the day's rules it
+        goes against, one line each; [] when none. It is counted among today's positions already, so the
+        count is over the cap only past it. Nothing is refused here: the position is there."""
+        cfg = self._cfg
+        base = inst_id.split("-")[0]
+        word = "多" if direction == "long" else "空"
+        lines = []
+        try:
+            status = self.status(fresh=True)
+        except (OkxError, OkxNetworkError) as exc:
+            log.warning("discipline: records unreadable for a hand-placed position (%s)", type(exc).__name__)
+            return [f"读不到 {cfg.broker_name} 的平仓记录，今天开了几笔、连亏几笔这次没法核对"]
+        if status.stopped:
+            lines.append(f"今天已经停手（{status.stopped}），这张是停手以后开的")
+        plan = self.plan(status.day)
+        if plan is None:
+            if cfg.plan_required:
+                lines.append(f"今天（交易日 {day_label(status.day)}）还没有交易计划")
+        else:
+            item = plan.item(inst_id)
+            if item is None:
+                lines.append(f"今天的交易计划里没有 {base}")
+            elif item.bias == "none":
+                lines.append(f"今天的交易计划是观望（{base}），这张是做{word}")
+            elif not item.allows(direction):
+                lines.append(f"逆着计划：今天的计划是{BIASES[item.bias]}（{base}），这张是做{word}")
+        if not adding and cfg.plan_max_trades and status.opened > cfg.plan_max_trades:
+            lines.append(f"今天第 {status.opened} 笔新仓，超过了每天 {cfg.plan_max_trades} 笔的上限")
+        return lines
+
     def status_lines(self, amounts: bool = True) -> list[str]:
         """For the trading settings card and the AI: the plan in force and how the day stands."""
         cfg = self._cfg

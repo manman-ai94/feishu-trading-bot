@@ -69,6 +69,7 @@ HELP_TEXT = """我是交易助手，可以做这些事：
 - 发“15 分钟后再看一下”，到时我再看一次行情和仓位，回在这里（最长 4 小时）
 - 发“我用北京时间”，跟你说时间时北京时间写在前面
 - 定时盯仓：发“每 4 小时盯一下仓位”（几小时你定），持仓期间按时发卡片：离止损止盈多远、浮动盈亏、几句点评，只看不动。发“盯仓”看设置，“停止盯仓”关掉
+- 15 分钟状态：发“状态推送”，每根 15 分钟 K 线收盘算一次趋势（上涨、下跌、震荡）、波动（低、中、高）和能做哪边（照今天的计划），有变化就发一行；“状态推送每根都发”每根都发，“停止状态推送”关掉
 - 发“记个诉求：……”，把想让我做到的事记下来；我做不到的事也会自动记。发“诉求清单”看记了什么，发“诉求 3 做好了”或“诉求 3 不做了”标掉一条
 - 问题前面加“深度”，我会多查几轮、分析得更细
 - 发“记住：……”，把交易规则、心得或资料存进资料库，以后回答时我会参考。发“资料”看资料库里有什么
@@ -243,6 +244,7 @@ class Router:
         watch: PositionWatch | None = None,
         discipline=None,
         trail=None,
+        pulse=None,
     ):
         """`save_setting(name, value)` writes one line of .env, so a group the
         owner registers survives a restart. `restart()` ends the process; the
@@ -272,6 +274,7 @@ class Router:
         self._watch = watch
         self._discipline = discipline
         self._trail = trail
+        self._pulse = pulse
         self._lock = threading.Lock()
         self._seen: OrderedDict[str, None] = OrderedDict()
         self._group_questions: dict[str, int] = {}  # local date -> count
@@ -401,7 +404,7 @@ class Router:
             self._learn(message, _note_body(text))
         elif _ZONE_PREF.match(text.strip(" 。.!！~")):
             self._zone_command(message, text)
-        elif self._plan_command(message, text) or self._trail_command(message, text):
+        elif self._pulse_command(message, text) or self._plan_command(message, text) or self._trail_command(message, text):
             pass
         elif not self._watch_command(message, text) and not self._recheck_command(message, text):
             # Before the orders: "跌破 3800 提醒我平仓" asks to be told, never for a close.
@@ -544,6 +547,17 @@ class Router:
         if self._trail is None:
             return False
         reply = self._trail.handle(text)
+        if reply is None:
+            return False
+        self._feishu.reply_text(message.message_id, reply)
+        self._remember_fixed(message.chat_id, text, "", reply)
+        return True
+
+    def _pulse_command(self, message: IncomingMessage, text: str) -> bool:
+        """ "状态推送", "每根15分钟K线都输出这三个方向", "停止状态推送" (pulse.py). False when it is none of them."""
+        if self._pulse is None:
+            return False
+        reply = self._pulse.handle(text, message.chat_id)
         if reply is None:
             return False
         self._feishu.reply_text(message.message_id, reply)

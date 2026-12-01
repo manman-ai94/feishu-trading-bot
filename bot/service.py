@@ -21,7 +21,7 @@ from .journal import Journal
 from .market import build_market_context
 from .exposure import card_lines, measure
 from .models import AccountState
-from .monitor import Event, Monitor, position_brief
+from .monitor import Event, Monitor, how_to_act, position_brief
 from .okx_client import OkxClient, OkxError, OkxNetworkError
 from .reports import DISCLAIMER, account_text, equity_text, event_markdown, journal_text, status_markdown
 from .review import week_text
@@ -160,8 +160,16 @@ class Reporter:
     def exposure_lines(self, state: AccountState | None) -> list[str]:
         """What every stop on the account would cost together, and what it is made of: for the owner's card
         and the AI. [] when there is nothing on the account or it cannot be read."""
-        if state is None:
+        measured = self._exposure(state)
+        if measured is None:
             return []
+        exposure, equity, ccy = measured
+        return card_lines(exposure, equity, self._cfg.trade_max_total_risk_pct, ccy)
+
+    def _exposure(self, state: AccountState | None):
+        """(every piece of risk on the account, the equity, the currency of both), or None when it cannot be read."""
+        if state is None:
+            return None
         specs: dict[str, Decimal | None] = {}
 
         def per(inst_id: str) -> Decimal | None:
@@ -178,11 +186,11 @@ class Reporter:
             exposure = measure(state, orders, triggers, per)
         except Exception:  # figures beside the account: a card is never held up for them
             log.exception("could not measure the account's total risk")
-            return []
+            return None
         equity = Decimal(str(state.snapshot.total_eq or 0))
         # The unit of the losses: the account's own (USD on an MT5 account), USDT for OKX's USDT contracts.
         ccy = state.positions[0].pnl_ccy if state.positions else ("USD" if self._cfg.mt5 else "USDT")
-        return card_lines(exposure, equity, self._cfg.trade_max_total_risk_pct, ccy)
+        return exposure, equity, ccy
 
     def account_for_ai(self, fresh: bool = False) -> str | None:
         """The account, the positions and every order waiting on it (the bot's and those placed by hand),
@@ -243,7 +251,7 @@ class Reporter:
             return []
         last = closed[-1]
         side = "多" if last.direction == "long" else "空"
-        size = f" {last.closed_size:,.10g} 张" if last.closed_size else ""
+        size = f" {last.size_text}" if last.closed_size else ""
         head = f"**最近一笔平仓**：{both(last.closed_at, self._cfg.tz)} {last.inst_id.split('-')[0]} {side}单{size}"
         return [head, *(f"- {line}" for line in close_lines(last, triggers))]
 
@@ -272,6 +280,8 @@ class Reporter:
 
     def notify_event(self, event: Event) -> None:
         event = self._with_stop_note(event)
+        if event.by_hand and event.kind in ("opened", "increased"):
+            event = self._with_hand_check(event)
         template = "red" if event.warning else EVENT_COLOURS.get(event.kind, "blue")
         hint = self._watch_hint(event)
         try:
@@ -290,6 +300,57 @@ class Reporter:
             self._tell_day_stop()
         if event.kind == "closed" and self.reviewer is not None:
             self.reviewer.on_close(event.inst_id)
+
+    def _with_hand_check(self, event: Event) -> Event:
+        """A position opened or added to by hand, outside the bot: the plan, the day's count, the stop rule and
+        the total-risk cap only ever see the bot's own orders, so this one is held up against them now, on the
+        card that reports it, rather than at the next timed look. It says what is off; it changes nothing."""
+        try:
+            return self._hand_checked(event)
+        except Exception:  # the card about the position goes out regardless
+            log.exception("could not check a hand-placed position against the rules")
+            return event
+
+    def _hand_checked(self, event: Event) -> Event:
+        cfg = self._cfg
+        state = self.current_state()
+        position = None
+        if state is not None:
+            position = next((p for p in state.positions if p.inst_id == event.inst_id and p.direction == event.direction), None)
+        private: list[str] = []
+        public: list[str] = []
+        if position is not None and position.stop_loss is None:
+            private.append("没有止损")
+            public.append("没有止损")
+        cap = cfg.trade_max_total_risk_pct
+        measured = self._exposure(state) if cap else None
+        if measured is not None:
+            exposure, equity, ccy = measured
+            share = exposure.loss / equity * 100 if equity > 0 else None
+            if share is not None and share > Decimal(str(cap)):
+                private.append(
+                    f"账户总风险（所有止损都打到，没止损的算到强平价）约 {exposure.loss:,.2f} {ccy}，"
+                    f"占权益 {share:.1f}%，超过你定的上限 {cap:g}%"
+                )
+                public.append(f"账户总风险占权益 {share:.1f}%，超过上限 {cap:g}%")
+        if self.discipline is not None:
+            rules = self.discipline.breaches(event.inst_id, event.direction, adding=event.kind == "increased")
+            private.extend(rules)
+            public.extend(rules)
+        what = "开" if event.kind == "opened" else "加"
+        head = f"这张是在 {cfg.broker_name} 里手动{what}的，机器人的规则只管它自己下的单，所以现在对照了一下"
+        title = event.title.replace("开仓：", "手动开仓：", 1).replace("加仓：", "手动加仓：", 1)
+        if not private:
+            ok = f"{head}：有止损，在今天的计划和笔数之内，总风险没超上限。"
+            return replace(event, title=title, private_lines=(*event.private_lines, ok), public_lines=(*event.public_lines, ok))
+        tail = [line for line in (how_to_act(cfg, [event.inst_id]), "机器人不会自己动你的仓位。") if line]
+        return replace(
+            event,
+            title=title,
+            warning=True,
+            private_lines=(*event.private_lines, f"**{head}，有 {len(private)} 处不合规则：**", *(f"✗ {line}" for line in private), *tail),
+            public_lines=(*event.public_lines, f"**{head}，有 {len(public)} 处不合规则：**", *(f"✗ {line}" for line in public)),
+        )
 
     def _watch_hint(self, event: Event) -> str:
         """Under an open or an addition, while the timed position watch is off: how to have the position

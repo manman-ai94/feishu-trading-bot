@@ -211,6 +211,7 @@ class FakeMt5:
                 self.deals.pop()
                 self._deal(0 if buy else 1, 0, request["volume"], price, 0.0, row.ticket, 3, ms, order, comment)
                 row.comment = comment
+                row.magic = request.get("magic", 0)
             self.history_orders.append(NS(
                 ticket=order, time_setup=ms // 1000, time_setup_msc=ms, type=request["type"], state=4, symbol=request["symbol"],
                 volume_initial=request["volume"], volume_current=0.0, price_open=0.0, sl=request.get("sl", 0.0),

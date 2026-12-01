@@ -72,6 +72,7 @@ POSITION_BUY = 0
 DEAL_BUY, DEAL_SELL = 0, 1
 DEAL_IN, DEAL_OUT, DEAL_INOUT, DEAL_OUT_BY = 0, 1, 2, 3
 DEAL_REASON_SL, DEAL_REASON_TP, DEAL_REASON_SO = 4, 5, 6
+DEAL_REASON_EXPERT = 3  # sent by a program (the bot); 0, 1 and 2 are the terminal, the phone app and the web
 ACTION_DEAL, ACTION_PENDING, ACTION_SLTP, ACTION_MODIFY, ACTION_REMOVE = 1, 5, 6, 7, 8
 FILLING_FOK, FILLING_IOC, FILLING_RETURN = 0, 1, 2
 TIME_GTC = 0
@@ -678,9 +679,15 @@ class Mt5Client:
                     coins=volume * size if size else None,
                     coin_ccy=base if size else "",
                     unit="手",
+                    by_hand=sum(float(row.volume) for row in rows if not self._bots(row)),
                 )
             )
         return positions
+
+    @staticmethod
+    def _bots(row) -> bool:
+        """Whether the bot opened this ticket: its magic number, or (should a terminal drop it) its comment."""
+        return int(getattr(row, "magic", 0) or 0) == MAGIC or str(getattr(row, "comment", "") or "").startswith(BOT_PREFIX)
 
     @staticmethod
     def _stops(symbol: str, direction: str, rows: list) -> tuple[StopOrder, ...]:
@@ -769,6 +776,7 @@ class Mt5Client:
             fee=fee,
             sl_trigger_px=float(row.sl) or None,
             tp_trigger_px=float(row.tp) or None,
+            unit="手",
         )
 
     def pending_orders(self, inst_id: str | None = None) -> list[OrderInfo]:
@@ -896,6 +904,16 @@ class Mt5Client:
         rows: list[dict] = []
         triggers: list[dict] = []
         pending_close: dict | None = None
+        sizes: dict[str, tuple[float, str]] = {}  # per symbol: ounces (or coins) per lot, and their name
+
+        def size_of(symbol: str) -> tuple[float, str]:
+            if symbol not in sizes:
+                info = self._link.call("symbol_info", symbol)
+                per = float(getattr(info, "trade_contract_size", 0) or 0) if info is not None else 0.0
+                inst_id = self.inst_id_of(symbol)
+                base = inst_id.split("-")[0] if "-" in inst_id else str(getattr(info, "currency_base", "") or symbol)
+                sizes[symbol] = (per, base)
+            return sizes[symbol]
 
         def flush() -> None:
             nonlocal pending_close
@@ -913,6 +931,7 @@ class Mt5Client:
                 campaign["fee"] = 0.0
             realized = c["profit"] + fee + c["swap"]
             symbol, direction = c["key"]
+            per, base = size_of(symbol)
             rows.append({
                 "instId": self.inst_id_of(symbol), "instType": "SWAP", "mgnMode": "cross",
                 "posSide": direction if hedging else "net", "direction": direction, "type": kind,
@@ -920,6 +939,8 @@ class Mt5Client:
                 "closeTotalPos": _number(c["volume"]), "pnl": _number(c["profit"]), "fee": _number(fee),
                 "fundingFee": _number(c["swap"]), "liqPenalty": "0", "realizedPnl": _number(realized), "ccy": currency,
                 "cTime": str(c["started"]), "uTime": str(c["at"]), "posId": f"{symbol}:{direction}:{c['started']}",
+                "unit": "手", **({"coins": _number(c["volume"] * per), "coinCcy": base} if per else {}),
+                "closeBy": "bot" if c["reason"] == DEAL_REASON_EXPERT else ("hand" if c["reason"] in (0, 1, 2) else ""),
             })  # fmt: skip
             if c["reason"] in (DEAL_REASON_SL, DEAL_REASON_TP):
                 side = "sl" if c["reason"] == DEAL_REASON_SL else "tp"
